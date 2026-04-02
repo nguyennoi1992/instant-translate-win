@@ -18,6 +18,7 @@ namespace InstantTranslateWin.App;
 public partial class MainWindow : FluentWindow
 {
     private const int HotkeyId = 1001;
+    private const string DefaultHotkeyKey = "E";
     private const string DefaultTargetLanguage = "English";
     private const string ApiProviderGemini = "Gemini";
     private const string ApiProviderLocalAi = "LocalAi";
@@ -445,7 +446,7 @@ public partial class MainWindow : FluentWindow
     {
         try
         {
-            popup.ShowAtBottomRight();
+            popup.ShowNearCursor();
             return true;
         }
         catch
@@ -498,6 +499,7 @@ public partial class MainWindow : FluentWindow
     {
         try
         {
+            AppDiagnostics.LogInfo("HotkeyTranslation.Start", "Hotkey pressed. Starting foreground text capture.");
             var settings = BuildSettingsFromUi(includeApiKey: false);
             if (
                 !TryResolveProviderRequest(
@@ -508,11 +510,21 @@ public partial class MainWindow : FluentWindow
                 )
             )
             {
+                AppDiagnostics.LogInfo(
+                    "HotkeyTranslation.ConfigurationInvalid",
+                    $"Provider={settings.ActiveApiProvider}; Error={validationError}; Kind={validationErrorKind}"
+                );
                 ShowProviderValidationError(validationError, validationErrorKind);
                 return;
             }
 
-            var selectedText = await _captureService.CaptureSelectedTextAsync();
+            var selectedText = await _captureService.CaptureSelectedTextAsync(GetHotkeyVirtualKey(settings));
+            AppDiagnostics.LogInfo(
+                "HotkeyTranslation.CaptureCompleted",
+                string.IsNullOrWhiteSpace(selectedText)
+                    ? "Selected text is empty after capture."
+                    : $"Selected text length={selectedText.Length}; Preview={CreateDiagnosticPreview(selectedText)}"
+            );
 
             if (string.IsNullOrWhiteSpace(selectedText))
             {
@@ -536,6 +548,7 @@ public partial class MainWindow : FluentWindow
         }
         catch (Exception ex)
         {
+            AppDiagnostics.LogHandledException("HotkeyTranslation.Exception", ex);
             ShowStatus("Lỗi dịch", ex.Message, InfoBarSeverity.Error);
         }
     }
@@ -917,6 +930,16 @@ public partial class MainWindow : FluentWindow
         }
 
         return sourceText.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+    }
+
+    private static string CreateDiagnosticPreview(string text)
+    {
+        var normalized = text.Replace("\r", "\\r", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal);
+
+        return normalized.Length <= 120
+            ? normalized
+            : normalized[..120] + "...";
     }
 
     private bool HasActiveTranslation()
@@ -1570,6 +1593,16 @@ public partial class MainWindow : FluentWindow
         return true;
     }
 
+    private static int GetHotkeyVirtualKey(AppSettings settings)
+    {
+        if (!Enum.TryParse<Key>(settings.HotkeyKey, true, out var key) || key == Key.None)
+        {
+            return 0;
+        }
+
+        return KeyInterop.VirtualKeyFromKey(key);
+    }
+
     private void AddToHistory(string sourceText, string translatedText, string modelName)
     {
         var record = new TranslationRecord
@@ -1866,11 +1899,11 @@ public partial class MainWindow : FluentWindow
     {
         if (string.IsNullOrWhiteSpace(key))
         {
-            return "E";
+            return DefaultHotkeyKey;
         }
 
         var normalized = key.Trim().ToUpperInvariant();
-        return HotkeyKeys.Contains(normalized) ? normalized : "E";
+        return HotkeyKeys.Contains(normalized) ? normalized : DefaultHotkeyKey;
     }
 
     private static string NormalizeTargetLanguage(string? targetLanguage)
@@ -1890,6 +1923,11 @@ public partial class MainWindow : FluentWindow
 
     private static string NormalizeAppTheme(string? appTheme)
     {
+        if (string.Equals(appTheme?.Trim(), "System", StringComparison.OrdinalIgnoreCase))
+        {
+            return "System";
+        }
+
         return string.Equals(appTheme?.Trim(), "Dark", StringComparison.OrdinalIgnoreCase)
             ? "Dark"
             : "Light";
@@ -1902,6 +1940,14 @@ public partial class MainWindow : FluentWindow
 
     private static ApplicationTheme ToApplicationTheme(string? appTheme)
     {
+        if (string.Equals(NormalizeAppTheme(appTheme), "System", StringComparison.Ordinal))
+        {
+            var systemTheme = ApplicationThemeManager.GetSystemTheme();
+            return systemTheme == Wpf.Ui.Appearance.SystemTheme.Dark
+                ? ApplicationTheme.Dark
+                : ApplicationTheme.Light;
+        }
+
         return IsDarkTheme(appTheme) ? ApplicationTheme.Dark : ApplicationTheme.Light;
     }
 
@@ -2035,6 +2081,7 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
+        ThemeOptions.Add(new ThemeOptionItem("Theo Windows", "System"));
         ThemeOptions.Add(new ThemeOptionItem("Sáng", "Light"));
         ThemeOptions.Add(new ThemeOptionItem("Tối", "Dark"));
     }

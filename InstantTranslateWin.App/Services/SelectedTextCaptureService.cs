@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
+using System.Diagnostics;
 
 namespace InstantTranslateWin.App.Services;
 
@@ -18,12 +19,16 @@ public sealed class SelectedTextCaptureService
 
     private const uint InputKeyboard = 1;
     private const uint KeyEventKeyUp = 0x0002;
-    private const int ModifierReleasePollAttempts = 12;
-    private const int ModifierReleasePollDelayMs = 10;
-    private const int PostHotkeySettlingDelayMs = 12;
-    private const int CopyPollAttempts = 12;
-    private const int CopyPollDelayMs = 18;
-    private const int CopyFallbackDelayMs = 24;
+    private const uint KeyEventScanCode = 0x0008;
+    private const uint KeyEventExtendedKey = 0x0001;
+    private const int ModifierReleasePollAttempts = 50;
+    private const int ModifierReleasePollDelayMs = 20;
+    private const int PostHotkeySettlingDelayMs = 70;
+    private const int CopyRoundAttempts = 2;
+    private const int CopyRoundRetryDelayMs = 90;
+    private const int CopyPollAttempts = 30;
+    private const int CopyPollDelayMs = 25;
+    private const int CopyFallbackDelayMs = 60;
     private const int ClipboardWriteRetryAttempts = 4;
     private const int ClipboardWriteRetryDelayMs = 12;
 
@@ -35,6 +40,18 @@ public sealed class SelectedTextCaptureService
 
     [DllImport("user32.dll")]
     private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, nuint dwExtraInfo);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT
@@ -62,16 +79,25 @@ public sealed class SelectedTextCaptureService
 
     private sealed record CaptureResult(string? Text, uint ClipboardSequence);
 
-    public async Task<string?> CaptureSelectedTextAsync()
+    public async Task<string?> CaptureSelectedTextAsync(int hotkeyVirtualKey = 0)
     {
         // Bước nhanh: thử UI Automation trước để tránh đụng clipboard khi có thể.
-        await WaitForModifierKeysReleaseAsync();
+        var targetWindow = GetForegroundWindow();
+        AppDiagnostics.LogInfo("SelectedTextCapture.Start", $"{GetFocusedElementSummary()}; ForegroundWindow=0x{targetWindow.ToInt64():X}");
+        await WaitForHotkeyKeysReleaseAsync(hotkeyVirtualKey);
         await Task.Delay(PostHotkeySettlingDelayMs);
+        RestoreForegroundWindow(targetWindow, "InitialRestore");
         var automationCapturedText = TryCaptureFromUiAutomation();
         if (!string.IsNullOrWhiteSpace(automationCapturedText))
         {
+            AppDiagnostics.LogInfo(
+                "SelectedTextCapture.UiAutomationSuccess",
+                $"Length={automationCapturedText.Length}; Preview={CreatePreview(automationCapturedText)}"
+            );
             return automationCapturedText;
         }
+
+        AppDiagnostics.LogInfo("SelectedTextCapture.UiAutomationMiss", "UI Automation returned no selected text.");
 
         IDataObject? backupClipboard = null;
         // Sentinel giúp phân biệt "clipboard cũ" với dữ liệu vừa copy từ app đang focus.
@@ -90,23 +116,116 @@ public sealed class SelectedTextCaptureService
         }
 
         baselineSequence = GetClipboardSequenceNumber();
+        AppDiagnostics.LogInfo("SelectedTextCapture.ClipboardBaseline", $"Sequence={baselineSequence}");
 
         sentinelApplied = await TrySetClipboardTextWithRetryAsync(sentinel);
+        AppDiagnostics.LogInfo(
+            "SelectedTextCapture.Sentinel",
+            $"Applied={sentinelApplied}; SentinelLength={sentinel.Length}"
+        );
 
-        result = await TryCaptureByCopyAsync(sentinel, sentinelApplied, baselineSequence, useInsertFallback: false);
-        if (string.IsNullOrWhiteSpace(result.Text))
+        result = new CaptureResult(null, 0);
+        for (var attempt = 0; attempt < CopyRoundAttempts; attempt++)
         {
+            AppDiagnostics.LogInfo("SelectedTextCapture.CopyRound", $"Round={attempt + 1}; Mode=Ctrl+C");
+            result = await TryCaptureByCopyAsync(
+                sentinel,
+                sentinelApplied,
+                baselineSequence,
+                useInsertFallback: false,
+                targetWindow,
+                hotkeyVirtualKey,
+                useLegacyKeybdEvent: false
+            );
+            if (!string.IsNullOrWhiteSpace(result.Text))
+            {
+                AppDiagnostics.LogInfo(
+                    "SelectedTextCapture.CopyRoundSuccess",
+                    $"Round={attempt + 1}; Mode=Ctrl+C; Length={result.Text.Length}; Sequence={result.ClipboardSequence}; Preview={CreatePreview(result.Text)}"
+                );
+                break;
+            }
+
             // Một số app không phản hồi tốt với Ctrl+C khi focus thay đổi nhanh,
             // nên thử lại bằng Ctrl+Insert.
             await Task.Delay(CopyFallbackDelayMs);
-            result = await TryCaptureByCopyAsync(sentinel, sentinelApplied, baselineSequence, useInsertFallback: true);
+            AppDiagnostics.LogInfo("SelectedTextCapture.CopyRound", $"Round={attempt + 1}; Mode=Ctrl+Insert");
+            result = await TryCaptureByCopyAsync(
+                sentinel,
+                sentinelApplied,
+                baselineSequence,
+                useInsertFallback: true,
+                targetWindow,
+                hotkeyVirtualKey,
+                useLegacyKeybdEvent: false
+            );
+            if (string.IsNullOrWhiteSpace(result.Text))
+            {
+                await Task.Delay(CopyFallbackDelayMs);
+                AppDiagnostics.LogInfo("SelectedTextCapture.CopyRoundLegacy", $"Round={attempt + 1}; Mode=Ctrl+C; Engine=keybd_event");
+                result = await TryCaptureByCopyAsync(
+                    sentinel,
+                    sentinelApplied,
+                    baselineSequence,
+                    useInsertFallback: false,
+                    targetWindow,
+                    hotkeyVirtualKey,
+                    useLegacyKeybdEvent: true
+                );
+            }
+
+            if (string.IsNullOrWhiteSpace(result.Text))
+            {
+                await Task.Delay(CopyFallbackDelayMs);
+                AppDiagnostics.LogInfo("SelectedTextCapture.CopyRoundLegacy", $"Round={attempt + 1}; Mode=Ctrl+Insert; Engine=keybd_event");
+                result = await TryCaptureByCopyAsync(
+                    sentinel,
+                    sentinelApplied,
+                    baselineSequence,
+                    useInsertFallback: true,
+                    targetWindow,
+                    hotkeyVirtualKey,
+                    useLegacyKeybdEvent: true
+                );
+            }
+
+            if (!string.IsNullOrWhiteSpace(result.Text) || attempt >= CopyRoundAttempts - 1)
+            {
+                if (!string.IsNullOrWhiteSpace(result.Text))
+                {
+                    AppDiagnostics.LogInfo(
+                        "SelectedTextCapture.CopyRoundSuccess",
+                        $"Round={attempt + 1}; Mode=Ctrl+Insert; Length={result.Text.Length}; Sequence={result.ClipboardSequence}; Preview={CreatePreview(result.Text)}"
+                    );
+                }
+                break;
+            }
+
+            // Chromium/Opera đôi khi cập nhật clipboard muộn sau lần copy đầu.
+            await Task.Delay(CopyRoundRetryDelayMs);
         }
 
         automationCapturedText = string.IsNullOrWhiteSpace(result.Text)
             ? TryCaptureFromUiAutomation()
             : automationCapturedText;
 
+        if (!string.IsNullOrWhiteSpace(automationCapturedText) && string.IsNullOrWhiteSpace(result.Text))
+        {
+            AppDiagnostics.LogInfo(
+                "SelectedTextCapture.UiAutomationRetrySuccess",
+                $"Length={automationCapturedText.Length}; Preview={CreatePreview(automationCapturedText)}"
+            );
+        }
+
         RestoreClipboardIfUnchanged(backupClipboard, sentinel, sentinelApplied, result.ClipboardSequence);
+        if (string.IsNullOrWhiteSpace(result.Text) && string.IsNullOrWhiteSpace(automationCapturedText))
+        {
+            AppDiagnostics.LogInfo(
+                "SelectedTextCapture.Failed",
+                $"Unable to read selected text. {GetFocusedElementSummary()}"
+            );
+        }
+
         return !string.IsNullOrWhiteSpace(result.Text) ? result.Text : automationCapturedText;
     }
 
@@ -114,11 +233,20 @@ public sealed class SelectedTextCaptureService
         string sentinel,
         bool sentinelApplied,
         uint baselineSequence,
-        bool useInsertFallback
+        bool useInsertFallback,
+        IntPtr targetWindow,
+        int hotkeyVirtualKey,
+        bool useLegacyKeybdEvent
     )
     {
         // Mỗi lần thử sẽ gửi tổ hợp copy riêng và chờ clipboard đổi sequence.
-        SimulateCopyShortcut(useInsertFallback);
+        RestoreForegroundWindow(
+            targetWindow,
+            useLegacyKeybdEvent
+                ? (useInsertFallback ? "BeforeCtrlInsertLegacy" : "BeforeCtrlCLegacy")
+                : (useInsertFallback ? "BeforeCtrlInsert" : "BeforeCtrlC")
+        );
+        SimulateCopyShortcut(useInsertFallback, hotkeyVirtualKey, useLegacyKeybdEvent);
 
         var sequenceAtCapture = 0u;
         for (var i = 0; i < CopyPollAttempts; i++)
@@ -157,36 +285,114 @@ public sealed class SelectedTextCaptureService
                 sequenceAtCapture = currentSequence;
                 return new CaptureResult(text.Trim(), sequenceAtCapture);
             }
-            catch
+            catch (Exception ex)
             {
-                // Keep polling until timeout.
+                AppDiagnostics.LogHandledException(
+                    "SelectedTextCapture.CopyPollException",
+                    ex
+                );
             }
         }
+
+        AppDiagnostics.LogInfo(
+            "SelectedTextCapture.CopyTimedOut",
+            $"Mode={(useInsertFallback ? "Ctrl+Insert" : "Ctrl+C")}; Engine={(useLegacyKeybdEvent ? "keybd_event" : "SendInput")}; BaselineSequence={baselineSequence}; SentinelApplied={sentinelApplied}; LastSequence={sequenceAtCapture}"
+        );
 
         return new CaptureResult(null, sequenceAtCapture);
     }
 
-    private static void SimulateCopyShortcut(bool useInsertFallback)
+    private static void SimulateCopyShortcut(bool useInsertFallback, int hotkeyVirtualKey, bool useLegacyKeybdEvent)
     {
-        var copyKey = useInsertFallback ? VirtualKeyInsert : VirtualKeyC;
-        var inputs = new[]
+        AppDiagnostics.LogInfo(
+            "SelectedTextCapture.SimulateCopy",
+            $"Mode={(useInsertFallback ? "Ctrl+Insert" : "Ctrl+C")}; Engine={(useLegacyKeybdEvent ? "keybd_event" : "SendInput")}; HotkeyVirtualKey={hotkeyVirtualKey}; ForegroundNow=0x{GetForegroundWindow().ToInt64():X}"
+        );
+
+        if (useLegacyKeybdEvent)
         {
-            // Ép nhả modifier dễ gây nhiễu trước khi gửi Ctrl+<CopyKey>.
-            CreateKeyInput(VirtualKeyShift, keyUp: true),
-            CreateKeyInput(VirtualKeyAlt, keyUp: true),
-            CreateKeyInput(VirtualKeyLeftWindows, keyUp: true),
-            CreateKeyInput(VirtualKeyRightWindows, keyUp: true),
-            CreateKeyInput(VirtualKeyControl, keyUp: false),
-            CreateKeyInput(copyKey, keyUp: false),
-            CreateKeyInput(copyKey, keyUp: true),
-            CreateKeyInput(VirtualKeyControl, keyUp: true)
+            SimulateCopyShortcutWithKeybdEvent(useInsertFallback, hotkeyVirtualKey);
+            return;
+        }
+
+        var copyKey = useInsertFallback ? VirtualKeyInsert : VirtualKeyC;
+        var inputs = new List<INPUT>
+        {
+            // Chủ động nhả tổ hợp hotkey trước khi gửi copy.
+            CreateKeyInput(VirtualKeyShift, keyUp: true, useScanCode: false),
+            CreateKeyInput(VirtualKeyAlt, keyUp: true, useScanCode: false),
+            CreateKeyInput(VirtualKeyLeftWindows, keyUp: true, useScanCode: false),
+            CreateKeyInput(VirtualKeyRightWindows, keyUp: true, useScanCode: false),
+            CreateKeyInput(VirtualKeyControl, keyUp: true, useScanCode: true)
         };
 
-        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        if (hotkeyVirtualKey > 0)
+        {
+            inputs.Add(CreateKeyInput(hotkeyVirtualKey, keyUp: true, useScanCode: true));
+        }
+
+        inputs.Add(CreateKeyInput(VirtualKeyControl, keyUp: false, useScanCode: true));
+        inputs.Add(CreateKeyInput(copyKey, keyUp: false, useScanCode: true));
+        inputs.Add(CreateKeyInput(copyKey, keyUp: true, useScanCode: true));
+        inputs.Add(CreateKeyInput(VirtualKeyControl, keyUp: true, useScanCode: true));
+
+        _ = SendInput((uint)inputs.Count, [.. inputs], Marshal.SizeOf<INPUT>());
     }
 
-    private static INPUT CreateKeyInput(int virtualKey, bool keyUp)
+    private static void SimulateCopyShortcutWithKeybdEvent(bool useInsertFallback, int hotkeyVirtualKey)
     {
+        var copyKey = useInsertFallback ? VirtualKeyInsert : VirtualKeyC;
+        KeybdEventKeyUp(VirtualKeyShift);
+        KeybdEventKeyUp(VirtualKeyAlt);
+        KeybdEventKeyUp(VirtualKeyLeftWindows);
+        KeybdEventKeyUp(VirtualKeyRightWindows);
+        KeybdEventKeyUp(VirtualKeyControl);
+
+        if (hotkeyVirtualKey > 0)
+        {
+            KeybdEventKeyUp(hotkeyVirtualKey);
+        }
+
+        KeybdEventKeyDown(VirtualKeyControl);
+        KeybdEventKeyDown(copyKey);
+        KeybdEventKeyUp(copyKey);
+        KeybdEventKeyUp(VirtualKeyControl);
+    }
+
+    private static void KeybdEventKeyDown(int virtualKey)
+    {
+        var scanCode = (byte)MapVirtualKey((uint)virtualKey, 0);
+        var flags = virtualKey is VirtualKeyInsert ? KeyEventExtendedKey : 0u;
+        keybd_event((byte)virtualKey, scanCode, flags, 0);
+    }
+
+    private static void KeybdEventKeyUp(int virtualKey)
+    {
+        var scanCode = (byte)MapVirtualKey((uint)virtualKey, 0);
+        var flags = KeyEventKeyUp;
+        if (virtualKey is VirtualKeyInsert)
+        {
+            flags |= KeyEventExtendedKey;
+        }
+
+        keybd_event((byte)virtualKey, scanCode, flags, 0);
+    }
+
+    private static INPUT CreateKeyInput(int virtualKey, bool keyUp, bool useScanCode)
+    {
+        var scanCode = useScanCode ? (ushort)MapVirtualKey((uint)virtualKey, 0) : (ushort)0;
+        var isExtendedKey = virtualKey is VirtualKeyInsert;
+        var flags = keyUp ? KeyEventKeyUp : 0u;
+        if (useScanCode)
+        {
+            flags |= KeyEventScanCode;
+        }
+
+        if (isExtendedKey)
+        {
+            flags |= KeyEventExtendedKey;
+        }
+
         return new INPUT
         {
             Type = InputKeyboard,
@@ -194,9 +400,9 @@ public sealed class SelectedTextCaptureService
             {
                 KeyboardInput = new KEYBDINPUT
                 {
-                    VirtualKey = (ushort)virtualKey,
-                    ScanCode = 0,
-                    Flags = keyUp ? KeyEventKeyUp : 0,
+                    VirtualKey = useScanCode ? (ushort)0 : (ushort)virtualKey,
+                    ScanCode = scanCode,
+                    Flags = flags,
                     Time = 0,
                     ExtraInfo = 0
                 }
@@ -204,18 +410,23 @@ public sealed class SelectedTextCaptureService
         };
     }
 
-    private static async Task WaitForModifierKeysReleaseAsync()
+    private static async Task WaitForHotkeyKeysReleaseAsync(int hotkeyVirtualKey)
     {
-        // Wait briefly so global hotkey keys are released before simulating Ctrl+C.
+        // Wait so the registered hotkey combination is fully released before simulating Ctrl+C.
         for (var i = 0; i < ModifierReleasePollAttempts; i++)
         {
-            if (!IsAnyModifierPressed())
+            if (!IsAnyModifierPressed() && !IsKeyDown(hotkeyVirtualKey))
             {
                 return;
             }
 
             await Task.Delay(ModifierReleasePollDelayMs);
         }
+
+        AppDiagnostics.LogInfo(
+            "SelectedTextCapture.KeysStillPressed",
+            $"Ctrl={IsKeyDown(VirtualKeyControlState)}; Shift={IsKeyDown(VirtualKeyShift)}; Alt={IsKeyDown(VirtualKeyAlt)}; WinLeft={IsKeyDown(VirtualKeyLeftWindows)}; WinRight={IsKeyDown(VirtualKeyRightWindows)}; Hotkey={hotkeyVirtualKey}; HotkeyDown={IsKeyDown(hotkeyVirtualKey)}"
+        );
     }
 
     private static async Task<bool> TrySetClipboardTextWithRetryAsync(string text)
@@ -280,12 +491,79 @@ public sealed class SelectedTextCaptureService
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore UI automation fallback failures.
+            AppDiagnostics.LogHandledException("SelectedTextCapture.UiAutomationException", ex);
         }
 
         return null;
+    }
+
+    private static string CreatePreview(string text)
+    {
+        var normalized = text.Replace("\r", "\\r", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal);
+
+        return normalized.Length <= 120
+            ? normalized
+            : normalized[..120] + "...";
+    }
+
+    private static string GetFocusedElementSummary()
+    {
+        try
+        {
+            var focusedElement = AutomationElement.FocusedElement;
+            if (focusedElement is null)
+            {
+                return "FocusedElement=null";
+            }
+
+            var processName = "unknown";
+            try
+            {
+                processName = Process.GetProcessById(focusedElement.Current.ProcessId).ProcessName;
+            }
+            catch
+            {
+                // Ignore process lookup failures.
+            }
+
+            return
+                $"FocusedElement Name={focusedElement.Current.Name}; Class={focusedElement.Current.ClassName}; ControlType={focusedElement.Current.ControlType.ProgrammaticName}; Process={processName}; ProcessId={focusedElement.Current.ProcessId}";
+        }
+        catch (Exception ex)
+        {
+            AppDiagnostics.LogHandledException("SelectedTextCapture.FocusedElementSummaryException", ex);
+            return "FocusedElementSummary=unavailable";
+        }
+    }
+
+    private static void RestoreForegroundWindow(IntPtr targetWindow, string stage)
+    {
+        if (targetWindow == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            var currentForeground = GetForegroundWindow();
+            if (currentForeground == targetWindow)
+            {
+                return;
+            }
+
+            var restored = SetForegroundWindow(targetWindow);
+            AppDiagnostics.LogInfo(
+                "SelectedTextCapture.ForegroundRestore",
+                $"Stage={stage}; Restored={restored}; Target=0x{targetWindow.ToInt64():X}; Current=0x{currentForeground.ToInt64():X}"
+            );
+        }
+        catch (Exception ex)
+        {
+            AppDiagnostics.LogHandledException("SelectedTextCapture.ForegroundRestoreException", ex);
+        }
     }
 
     private static bool IsAnyModifierPressed()

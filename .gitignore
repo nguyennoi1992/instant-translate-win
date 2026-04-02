@@ -26,3 +26,6 @@ artifacts/setup/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local
+/scripts/

@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using Wpf.Ui.Controls;
 
 namespace InstantTranslateWin.App;
@@ -66,7 +67,7 @@ public partial class HotkeyProgressPopup : FluentWindow
         InitializeComponent();
     }
 
-    public void ShowAtBottomRight()
+    public void ShowNearCursor()
     {
         if (!IsVisible)
         {
@@ -76,7 +77,7 @@ public partial class HotkeyProgressPopup : FluentWindow
 
         try
         {
-            PositionAtBottomRight();
+            PositionNearCursor();
         }
         catch
         {
@@ -145,9 +146,12 @@ public partial class HotkeyProgressPopup : FluentWindow
         ResultStateIcon.Foreground = new SolidColorBrush(Colors.White);
 
         ResultTitleTextBlock.Text = "Dịch thành công";
-        ResultMessageTextBlock.Text = $"Kết quả: {NormalizeSingleLine(resultText, 96)}";
-        TitleTextBlock.Text = NormalizeSingleLine(subtitle, 64);
-        PositionAtBottomRight();
+        ResultMessageTextBlock.Text = resultText?.Trim() ?? string.Empty;
+        ResultMessageTextBlock.FontSize = ResolveResultFontSize(resultText);
+        ApplyResultLayout(resultText);
+        TitleTextBlock.Text = NormalizeSingleLine(subtitle, 72);
+        UpdateLayout();
+        PositionNearCursor();
     }
 
     public void SetErrorState(string subtitle, bool showRestartAction = false)
@@ -161,9 +165,12 @@ public partial class HotkeyProgressPopup : FluentWindow
         ResultStateIcon.Foreground = new SolidColorBrush(Colors.White);
 
         ResultTitleTextBlock.Text = "Dịch thất bại";
-        ResultMessageTextBlock.Text = NormalizeSingleLine(subtitle, 96);
+        ResultMessageTextBlock.Text = subtitle?.Trim() ?? string.Empty;
+        ResultMessageTextBlock.FontSize = 14;
+        ApplyResultLayout(subtitle);
         TitleTextBlock.Text = "Có lỗi xảy ra";
-        PositionAtBottomRight();
+        UpdateLayout();
+        PositionNearCursor();
     }
 
     public void ScheduleClose(TimeSpan delay)
@@ -193,6 +200,24 @@ public partial class HotkeyProgressPopup : FluentWindow
         if (_autoCloseRequested)
         {
             StartCloseCountdown(HoverCloseDelay);
+        }
+    }
+
+    private void ShellBorder_OnPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed || IsInteractiveElement(e.OriginalSource as DependencyObject))
+        {
+            return;
+        }
+
+        try
+        {
+            DragMove();
+            e.Handled = true;
+        }
+        catch
+        {
+            // Ignore drag failures for lightweight popup.
         }
     }
 
@@ -229,7 +254,7 @@ public partial class HotkeyProgressPopup : FluentWindow
         }, token);
     }
 
-    private void PositionAtBottomRight()
+    private void PositionNearCursor()
     {
         if (!IsLoaded)
         {
@@ -260,11 +285,23 @@ public partial class HotkeyProgressPopup : FluentWindow
             return;
         }
 
-        var workArea = ResolveCurrentMonitorWorkArea();
+        var workArea = ResolveCurrentMonitorWorkArea(out var cursorPosition);
         const double edgeMargin = 16;
+        const double cursorOffsetX = 18;
+        const double cursorOffsetY = 20;
 
-        var targetLeft = workArea.Right - width - edgeMargin;
-        var targetTop = workArea.Bottom - height - edgeMargin;
+        var targetLeft = cursorPosition.X + cursorOffsetX;
+        var targetTop = cursorPosition.Y + cursorOffsetY;
+
+        if (targetLeft + width + edgeMargin > workArea.Right)
+        {
+            targetLeft = cursorPosition.X - width - cursorOffsetX;
+        }
+
+        if (targetTop + height + edgeMargin > workArea.Bottom)
+        {
+            targetTop = cursorPosition.Y - height - cursorOffsetY;
+        }
 
         var minLeft = workArea.Left + edgeMargin;
         var minTop = workArea.Top + edgeMargin;
@@ -286,16 +323,18 @@ public partial class HotkeyProgressPopup : FluentWindow
         Top = Math.Clamp(targetTop, minTop, maxTop);
     }
 
-    private Rect ResolveCurrentMonitorWorkArea()
+    private Rect ResolveCurrentMonitorWorkArea(out Point cursorPosition)
     {
         if (!GetCursorPos(out var cursorPoint))
         {
+            cursorPosition = new Point(SystemParameters.WorkArea.Right - 24, SystemParameters.WorkArea.Bottom - 24);
             return SystemParameters.WorkArea;
         }
 
         var monitor = MonitorFromPoint(cursorPoint, MonitorDefaultToNearest);
         if (monitor == IntPtr.Zero)
         {
+            cursorPosition = new Point(cursorPoint.X, cursorPoint.Y);
             return SystemParameters.WorkArea;
         }
 
@@ -305,12 +344,14 @@ public partial class HotkeyProgressPopup : FluentWindow
         };
         if (!GetMonitorInfo(monitor, ref monitorInfo))
         {
+            cursorPosition = new Point(cursorPoint.X, cursorPoint.Y);
             return SystemParameters.WorkArea;
         }
 
         var source = PresentationSource.FromVisual(this);
         var transformFromDevice = source?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
 
+        cursorPosition = transformFromDevice.Transform(new Point(cursorPoint.X, cursorPoint.Y));
         var topLeft = transformFromDevice.Transform(new Point(monitorInfo.Work.Left, monitorInfo.Work.Top));
         var bottomRight = transformFromDevice.Transform(new Point(monitorInfo.Work.Right, monitorInfo.Work.Bottom));
         return new Rect(topLeft, bottomRight);
@@ -378,6 +419,51 @@ public partial class HotkeyProgressPopup : FluentWindow
         }
 
         return $"{normalized[..(maxLength - 3)]}...";
+    }
+
+    private static double ResolveResultFontSize(string? resultText)
+    {
+        var length = resultText?.Trim().Length ?? 0;
+        if (length <= 120)
+        {
+            return 17;
+        }
+
+        if (length <= 260)
+        {
+            return 16;
+        }
+
+        return 15;
+    }
+
+    private void ApplyResultLayout(string? resultText)
+    {
+        var text = resultText?.Trim() ?? string.Empty;
+        var longestLineLength = text.Split(["\r\n", "\n"], StringSplitOptions.None)
+            .Select(line => line.Trim().Length)
+            .DefaultIfEmpty(0)
+            .Max();
+
+        if (longestLineLength <= 80)
+        {
+            Width = 560;
+            ResultMessageTextBlock.MaxWidth = 500;
+            ResultScrollViewer.MaxHeight = 300;
+            return;
+        }
+
+        if (longestLineLength <= 140)
+        {
+            Width = 680;
+            ResultMessageTextBlock.MaxWidth = 620;
+            ResultScrollViewer.MaxHeight = 340;
+            return;
+        }
+
+        Width = 780;
+        ResultMessageTextBlock.MaxWidth = 720;
+        ResultScrollViewer.MaxHeight = 420;
     }
 
     private void SetCurrentStep(string step, SymbolRegular icon)
@@ -452,5 +538,27 @@ public partial class HotkeyProgressPopup : FluentWindow
         {
             // Ignore close failures for non-critical popup.
         }
+    }
+
+    private static bool IsInteractiveElement(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is System.Windows.Controls.Button ||
+                source is System.Windows.Controls.TextBox ||
+                source is ScrollViewer)
+            {
+                return true;
+            }
+
+            source = source switch
+            {
+                Visual visual => VisualTreeHelper.GetParent(visual),
+                Visual3D visual3D => VisualTreeHelper.GetParent(visual3D),
+                _ => null
+            };
+        }
+
+        return false;
     }
 }

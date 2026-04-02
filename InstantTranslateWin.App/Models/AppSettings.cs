@@ -2,7 +2,7 @@ namespace InstantTranslateWin.App.Models;
 
 public sealed class AppSettings
 {
-    public string AppTheme { get; set; } = "Light";
+    public string AppTheme { get; set; } = "System";
 
     public string ActiveApiProvider { get; set; } = "Gemini";
 

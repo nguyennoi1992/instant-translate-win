@@ -5,7 +5,9 @@
                  xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  mc:Ignorable="d"
-                 Width="400"
+                 Width="620"
+                 MinWidth="500"
+                 MaxWidth="860"
                  MinHeight="0"
                  SizeToContent="Height"
                  ShowInTaskbar="False"
@@ -17,7 +19,8 @@
                  PreviewKeyDown="Window_PreviewKeyDown">
     <Grid Margin="8"
           MouseEnter="ShellBorder_OnMouseEnter"
-          MouseLeave="ShellBorder_OnMouseLeave">
+          MouseLeave="ShellBorder_OnMouseLeave"
+          PreviewMouseLeftButtonDown="ShellBorder_OnPreviewMouseLeftButtonDown">
         <ui:Card Padding="12">
             <Grid>
                 <Grid.RowDefinitions>
@@ -72,8 +75,8 @@
                                 VerticalAlignment="Top">
                         <ui:Card x:Name="PreviewBorder"
                                  Padding="8,6">
-                            <TextBlock x:Name="SourcePreviewTextBlock"
-                                       FontSize="12"
+                                 <TextBlock x:Name="SourcePreviewTextBlock"
+                                            FontSize="12"
                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                        Text="Nguồn: chưa có nội dung"
                                        TextTrimming="CharacterEllipsis"
@@ -149,12 +152,18 @@
 
                         <ui:Card Margin="0,8,0,0"
                                  Padding="8,6">
-                            <TextBlock x:Name="ResultMessageTextBlock"
-                                       FontSize="12"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                       TextTrimming="CharacterEllipsis"
-                                       TextWrapping="NoWrap"
-                                       Text="Kết quả" />
+                            <ScrollViewer x:Name="ResultScrollViewer"
+                                          MaxHeight="420"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <TextBlock x:Name="ResultMessageTextBlock"
+                                           MaxWidth="780"
+                                           FontSize="16"
+                                           LineHeight="24"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Text="Kết quả" />
+                            </ScrollViewer>
                         </ui:Card>
 
                         <ui:Button x:Name="RestartAppButton"

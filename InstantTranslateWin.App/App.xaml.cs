@@ -1,9 +1,9 @@
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
+using InstantTranslateWin.App.Services;
 
 namespace InstantTranslateWin.App;
 
@@ -217,7 +217,7 @@ public partial class App : System.Windows.Application
 
     private static void LogException(string source, Exception exception)
     {
-        LogRaw(source, exception.ToString());
+        AppDiagnostics.LogException(source, exception);
     }
 
     private static bool IsRecoverableUiException(Exception ex)
@@ -242,21 +242,6 @@ public partial class App : System.Windows.Application
 
     private static void LogRaw(string source, string message)
     {
-        try
-        {
-            var appDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "InstantTranslateWin"
-            );
-            Directory.CreateDirectory(appDir);
-
-            var logPath = Path.Combine(appDir, "runtime-errors.log");
-            var line = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {source}{Environment.NewLine}{message}{Environment.NewLine}{new string('-', 80)}{Environment.NewLine}";
-            File.AppendAllText(logPath, line);
-        }
-        catch
-        {
-            // Never throw from logging path.
-        }
+        AppDiagnostics.LogInfo(source, message);
     }
 }

@@ -8,6 +8,7 @@ namespace InstantTranslateWin.App.Services;
 public sealed class GlobalHotkeyService : IDisposable
 {
     private const int WmHotkey = 0x0312;
+    private const uint ModNoRepeat = 0x4000;
 
     private readonly Window _window;
     private readonly int _hotkeyId;
@@ -44,7 +45,7 @@ public sealed class GlobalHotkeyService : IDisposable
         _hwndSource = HwndSource.FromHwnd(handle);
         _hwndSource?.AddHook(HwndHook);
 
-        _registered = RegisterHotKey(handle, _hotkeyId, _modifiers, _virtualKeyCode);
+        _registered = RegisterHotKey(handle, _hotkeyId, _modifiers | ModNoRepeat, _virtualKeyCode);
         return _registered;
     }
 
